@@ -53,33 +53,33 @@ Standardparameter:
 | Port | `44030` |
 | Zugangsschlüssel | Zeichenfolge `mra1_...`. Sie lässt sich in den Einstellungen erzeugen. Beim Start über die Kommandozeile erzeugt MeshApp einen Schlüssel, falls noch keiner vorhanden ist. |
 
-Der direkte Server bedient jeweils einen Client, der die Schlüsselprüfung bestanden hat. Solange dieser Client verbunden ist, werden neue TCP-Verbindungen geschlossen.
+Der direkte Server bedient jeweils einen Client. Jede neue Verbindung durchläuft zuerst die Schlüsselprüfung. Bei Erfolg schließt der Server die bisherige Sitzung und akzeptiert die neue, auch wenn die Trennung des alten Sockets noch nicht erkannt wurde. Ein ungültiger Schlüssel oder ein unvollständiger Handshake unterbricht die aktive Sitzung nicht. Die Ersetzung wird durch den Schlüssel autorisiert, nicht durch übereinstimmende IP-Adressen; das Protokoll enthält keine separate Gerätekennung.
 
 Zu Beginn prüfen Client und Server, ob beide denselben Zugangsschlüssel kennen. Diese Prüfung heißt Authentifizierung. Dafür tauschen sie unverschlüsselte JSON-Nachrichten aus. Jede Nachricht wird in UTF-8 codiert und in einer eigenen Zeile übertragen.
 
 Nach erfolgreicher Prüfung werden die RPC-Nachrichten verschlüsselt. Jede TCP-Zeile enthält dann einen Block der Form `enc1_<base64url>`. Das Präfix `enc1_` kennzeichnet verschlüsselte Daten; base64url stellt die Binärdaten als Text dar.
 
-#### Diagnose einer belegten Sitzung
+#### Wiederverbindung und Sitzungsdiagnose
 
-`Rejecting direct RPC client: active remote session already exists` bedeutet, dass der Server die vorherige direkte Verbindung weiterhin als offen betrachtet. Die neue Verbindung wird vor der Authentifizierung geschlossen. Ein Client kann dies als `TRANSPORT_CLOSED` anzeigen; dieser Code allein erklärt die Ursache nicht.
+`Replacing direct RPC client after successful authentication` bedeutet, dass der neue Client den Schlüssel nachgewiesen hat und die bisherige Sitzung ersetzt. Ältere Versionen meldeten stattdessen `Rejecting direct RPC client: active remote session already exists` und schlossen die neue Verbindung vor der Authentifizierung. Clients konnten diese Ablehnung als `TRANSPORT_CLOSED` anzeigen; der Code allein erklärt eine Trennung nicht.
 
-Der direkte Transport hat keinen periodischen Heartbeat oder Inaktivitätstimeout und konfiguriert kein TCP-Keepalive. Die Sitzungsprüfung alle 250 ms beobachtet nur den lokalen Transportzustand. Ein Netzwerkausfall ohne beim Server eingehendes EOF oder Socket-Fehler kann den Platz daher belegt lassen. Auch ein verbundener, aber inaktiver Client sendet keine Anfragen.
+Der direkte Transport hat keinen periodischen Heartbeat oder Inaktivitätstimeout für authentifizierte Sitzungen und konfiguriert kein TCP-Keepalive. Die Sitzungsprüfung alle 250 ms beobachtet nur den lokalen Transportzustand. Nach einem Netzwerkausfall ohne EOF oder Socket-Fehler kann die alte Sitzung offen bleiben, blockiert aber keine neue Verbindung mit gültigem Schlüssel mehr. Während der Authentifizierung wartet jede Socket-Leseoperation höchstens 5 Sekunden auf Daten; danach wird der Timeout aufgehoben.
 
-Protokolle für Verbindungen, Ablehnungen und Trennungen enthalten diese Diagnosefelder:
+Protokolle für Verbindungen, Ersetzungen und Trennungen enthalten diese Diagnosefelder:
 
 | Feld | Bedeutung |
 |------|-----------|
 | `incomingConnectionId`, `incomingRemote` | Nummer des neuen Versuchs und Clientadresse mit Port. |
-| `active=[transport=direct-rpc-server-session-N, remote=..., local=...]` | Nummer und TCP-Endpunkte der Sitzung, die den Platz belegt. Die Nummerierung beginnt bei jedem Serverstart neu und umfasst abgelehnte Versuche. |
+| `previous=[transport=direct-rpc-server-session-N, remote=..., local=...]` | Nummer und TCP-Endpunkte der ersetzten Sitzung. Die Nummerierung beginnt bei jedem Serverstart neu und umfasst fehlgeschlagene Versuche. In älteren Protokollen hieß dieses Feld `active`. |
 | `openedAt`, `ageMs` | Erstellungszeit des authentifizierten Transports in UTC und Alter in Millisekunden. |
 | `receivedFrames`, `sentFrames` | Erfolgreich entschlüsselte eingehende und erfolgreich geschriebene ausgehende Frames nach der Authentifizierung. |
 | `lastReceiveAgoMs`, `lastSendAgoMs` | Millisekunden seit dem letzten erfolgreichen Lesen eines vollständigen Frames bzw. Schreiben; `-1` bedeutet, dass noch kein solcher Frame vorliegt. Erfolgreiches Schreiben bestätigt keinen Empfang beim Client. |
 | `readerPhase`, `readerState`, `writeInProgress` | Phase und Threadzustand des Lesers sowie eine laufende Schreiboperation. `reading` bedeutet normalerweise, dass auf einen weiteren Frame gewartet wird. |
 | `socketClosed`, `closeReason` | Lokaler Socketzustand und Schließgrund: `remote_eof`, `local_close`, `read_error:...`, `write_error:...` oder `reader_error:...`. `open` bedeutet, dass noch keine Schließung registriert wurde. |
 
-Sammeln Sie die Zeilen der ersten Verbindung, der Ablehnungen und einer eventuellen Trennung sowie die Clientprotokolle für denselben Zeitraum. Vergleichen Sie Sitzungsnummer, Endpunkt und Alter des letzten eingehenden Frames. Lange Funkstille ist ein Anlass, Geräteschlaf, Netzwerk-/VPN-Wechsel und weitere laufende Clients zu prüfen, beweist aber keine bestimmte Ursache. Bleibt `readerPhase=dispatching` oder `writeInProgress=true` ohne Fortschritt bestehen, erfassen Sie einen Thread-Dump des Servers. Die Momentaufnahmen sind Näherungen, da Lese- und Schreibvorgänge während der Erfassung weiterlaufen. Schlüssel, Nonces, Authentifizierungsnachweise und RPC-Inhalte werden in diesen Feldern nicht ausgegeben.
+Sammeln Sie bei wiederholten Trennungen die Zeilen zu Verbindungen, Ersetzungen, Authentifizierungsfehlern und Trennungen sowie die Clientprotokolle für denselben Zeitraum. Vergleichen Sie Sitzungsnummern, Endpunkte und Alter der letzten eingehenden Frames. Lange Funkstille ist ein Anlass, Geräteschlaf, Netzwerk-/VPN-Wechsel und weitere laufende Clients zu prüfen, beweist aber keine bestimmte Ursache. Bleibt `readerPhase=dispatching` oder `writeInProgress=true` ohne Fortschritt bestehen, erfassen Sie einen Thread-Dump des Servers. Die Momentaufnahmen sind Näherungen, da Lese- und Schreibvorgänge während der Erfassung weiterlaufen. Schlüssel, Nonces, Authentifizierungsnachweise und RPC-Inhalte werden in diesen Feldern nicht ausgegeben.
 
-Schließen Sie nach der Diagnose den bisherigen Client, um den Platz freizugeben. Erkennt der Server die Trennung nicht, stoppen und starten Sie den direkten RPC-Server. Dadurch wird die aktuelle direkte Sitzung beendet.
+Verbinden Sie sich erneut mit dem gültigen Schlüssel; ein Serverneustart zum Freigeben der alten Sitzung ist nicht erforderlich. Die zuletzt erfolgreich authentifizierte Verbindung wird aktiv. Mehrere Clients mit automatischer Wiederverbindung und demselben Schlüssel können sich gegenseitig verdrängen. Verwenden Sie deshalb nur eine Clientinstanz für die direkte Verbindung.
 
 <a id="external-rpc-router"></a>
 
@@ -415,6 +415,7 @@ Der Server sendet Ereignisse von sich aus, etwa wenn eine Chatnachricht eintriff
 | Prüfung mit `system.ping` beim Verbindungsaufbau | 5 Sekunden |
 | RPC-Aufrufe aus Formularen der Anwendung | Meist 15 Sekunden |
 | Aufbau einer direkten TCP-Verbindung | 5 Sekunden |
+| Warten des Servers auf Authentifizierungsdaten eines direkten Clients, je Socket-Leseoperation | 5 Sekunden |
 | Verbindung und Schlüsselprüfung über den Router | 8 Sekunden |
 | Abstand zwischen Verbindungsprüfungen zum Router | 15 Sekunden |
 | Zulässige Zeit ohne Nachrichten vom Router | 45 Sekunden |
