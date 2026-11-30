@@ -57,6 +57,28 @@ First, client and server check that they know the same access key. This check is
 
 After the check succeeds, RPC messages are encrypted. Each TCP line then carries one encrypted frame in the form `enc1_<base64url>`. The `enc1_` prefix identifies encrypted data; base64url represents the binary data as text.
 
+#### Diagnosing an occupied session
+
+`Rejecting direct RPC client: active remote session already exists` means the server still considers the previous direct transport open. It closes the incoming connection before authentication. A client may report this as `TRANSPORT_CLOSED`; that code alone does not explain the disconnect.
+
+The direct transport has no periodic heartbeat or idle timeout and does not configure TCP keepalive. Its 250 ms session watcher only observes local transport state. A network loss without EOF or a socket error reaching the server can therefore leave the slot occupied. A connected client that is simply idle also produces no requests.
+
+Connection, rejection and disconnection logs include these diagnostic fields:
+
+| Field | Meaning |
+|-------|---------|
+| `incomingConnectionId`, `incomingRemote` | Incoming attempt number and client address with port. |
+| `active=[transport=direct-rpc-server-session-N, remote=..., local=...]` | Number and TCP endpoints of the session occupying the slot. Numbering restarts with the server and includes rejected attempts. |
+| `openedAt`, `ageMs` | Authenticated transport creation time in UTC and age in milliseconds. |
+| `receivedFrames`, `sentFrames` | Successfully decrypted incoming frames and successfully written outgoing frames after authentication. |
+| `lastReceiveAgoMs`, `lastSendAgoMs` | Milliseconds since the last successful complete frame read or write; `-1` means no such frame yet. A successful write does not confirm client receipt. |
+| `readerPhase`, `readerState`, `writeInProgress` | Reader phase and thread state, and whether a write is in progress. `reading` usually means waiting for another frame. |
+| `socketClosed`, `closeReason` | Local socket state and closure reason: `remote_eof`, `local_close`, `read_error:...`, `write_error:...` or `reader_error:...`. `open` means no closure has been recorded. |
+
+Collect the initial connection, rejection and any disconnection lines, together with client logs for the same period. Compare the active session number, endpoint and last incoming frame age. A long silence is a reason to check device sleep, network/VPN changes and another running client, but does not prove any one cause. If `readerPhase=dispatching` or `writeInProgress=true` persists without progress, collect a server thread dump. Snapshots are approximate because reads and writes continue while they are collected. These fields exclude keys, nonces, authentication proofs and RPC contents.
+
+After collecting diagnostics, close the previous client to release the slot. If the server does not detect its disconnect, stop and restart the direct RPC server. This terminates the current direct session.
+
 ### External RPC Router
 
 An External RPC Router forwards messages between client and server when a direct TCP connection is not possible. The default cloud router is:

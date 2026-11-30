@@ -10,12 +10,15 @@ import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.SocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Objects;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * TCP transport for direct MeshApp RPC connections.
@@ -33,12 +36,22 @@ public final class LineRpcTransport implements RpcTransport {
     private static final long READER_JOIN_TIMEOUT_MS = 500;
 
     private final Socket socket;
+    private final SocketAddress remoteAddress;
+    private final SocketAddress localAddress;
     private final BufferedReader reader;
     private final BufferedWriter writer;
     private final String description;
     private final RpcSessionCipher sessionCipher;
+    private final Instant openedAt = Instant.now();
+    private final long openedNanos = System.nanoTime();
     private final CountDownLatch closedLatch = new CountDownLatch(1);
-    private final AtomicBoolean open = new AtomicBoolean(true);
+    private final AtomicReference<String> closeReason = new AtomicReference<>();
+    private final AtomicLong receivedFrames = new AtomicLong();
+    private final AtomicLong sentFrames = new AtomicLong();
+    private volatile long lastReceivedNanos;
+    private volatile long lastSentNanos;
+    private volatile String readerPhase = "not_started";
+    private volatile boolean writeInProgress;
     private volatile RpcTransportListener listener;
     private volatile Thread readerThread;
 
@@ -52,6 +65,8 @@ public final class LineRpcTransport implements RpcTransport {
                              String description,
                              RpcSessionCipher sessionCipher) {
         this.socket = Objects.requireNonNull(socket, "socket");
+        this.remoteAddress = socket.getRemoteSocketAddress();
+        this.localAddress = socket.getLocalSocketAddress();
         this.reader = Objects.requireNonNull(reader, "reader");
         this.writer = Objects.requireNonNull(writer, "writer");
         this.description = description != null ? description : "rpc-line";
@@ -116,28 +131,42 @@ public final class LineRpcTransport implements RpcTransport {
         Objects.requireNonNull(message, "message");
         try {
             synchronized (writer) {
-                String outbound = sessionCipher != null ? sessionCipher.encrypt(message) : message;
-                writer.write(outbound);
-                writer.newLine();
-                writer.flush();
+                writeInProgress = true;
+                try {
+                    String outbound = sessionCipher != null ? sessionCipher.encrypt(message) : message;
+                    writer.write(outbound);
+                    writer.newLine();
+                    writer.flush();
+                    lastSentNanos = System.nanoTime();
+                    sentFrames.incrementAndGet();
+                } finally {
+                    writeInProgress = false;
+                }
             }
         } catch (IOException e) {
-            RpcTransportListener currentListener = listener;
-            if (currentListener != null) {
-                currentListener.onError("RPC write failed: " + e.getMessage(), e);
+            try {
+                RpcTransportListener currentListener = listener;
+                if (currentListener != null) {
+                    currentListener.onError("RPC write failed: " + e.getMessage(), e);
+                }
+            } finally {
+                close("write_error:" + e.getClass().getSimpleName());
             }
-            close();
         }
     }
 
     @Override
     public boolean isOpen() {
-        return open.get() && !socket.isClosed();
+        return closeReason.get() == null && !socket.isClosed();
     }
 
     @Override
     public void close() {
-        if (!open.compareAndSet(true, false)) {
+        close("local_close");
+    }
+
+    private void close(String reason) {
+        if (!closeReason.compareAndSet(null, reason)) {
             return;
         }
         try {
@@ -176,6 +205,37 @@ public final class LineRpcTransport implements RpcTransport {
         }
     }
 
+    /**
+     * Best-effort diagnostic snapshot; never takes the reader/writer locks or
+     * includes RPC payloads, keys, nonces or authentication proofs. Successful
+     * writes only mean that the local socket accepted the frame.
+     */
+    String diagnosticSummary() {
+        long now = System.nanoTime();
+        long received = receivedFrames.get();
+        long sent = sentFrames.get();
+        Thread thread = readerThread;
+        String reason = closeReason.get();
+        return "transport=" + description
+                + ", remote=" + remoteAddress
+                + ", local=" + localAddress
+                + ", openedAt=" + openedAt
+                + ", ageMs=" + elapsedMillis(now, openedNanos)
+                + ", receivedFrames=" + received
+                + ", sentFrames=" + sent
+                + ", lastReceiveAgoMs=" + (received == 0 ? -1 : elapsedMillis(now, lastReceivedNanos))
+                + ", lastSendAgoMs=" + (sent == 0 ? -1 : elapsedMillis(now, lastSentNanos))
+                + ", readerPhase=" + readerPhase
+                + ", readerState=" + (thread != null ? thread.getState() : "not_started")
+                + ", writeInProgress=" + writeInProgress
+                + ", socketClosed=" + socket.isClosed()
+                + ", closeReason=" + (reason != null ? reason : "open");
+    }
+
+    private static long elapsedMillis(long now, long since) {
+        return TimeUnit.NANOSECONDS.toMillis(Math.max(0L, now - since));
+    }
+
     private void startReader() {
         readerThread = new Thread(this::readLoop, description + "-reader");
         readerThread.setDaemon(true);
@@ -183,24 +243,38 @@ public final class LineRpcTransport implements RpcTransport {
     }
 
     private void readLoop() {
+        String reason = "remote_eof";
         try {
-            String line;
-            while (isOpen() && (line = reader.readLine()) != null) {
+            while (isOpen()) {
+                readerPhase = "reading";
+                String line = reader.readLine();
+                if (line == null) {
+                    break;
+                }
+                readerPhase = "decoding";
                 String message = sessionCipher != null ? sessionCipher.decrypt(line) : line;
+                lastReceivedNanos = System.nanoTime();
+                receivedFrames.incrementAndGet();
+                readerPhase = "dispatching";
                 RpcTransportListener currentListener = listener;
                 if (currentListener != null) {
                     currentListener.onMessage(message);
                 }
             }
         } catch (IOException e) {
-            if (open.get()) {
+            reason = "read_error:" + e.getClass().getSimpleName();
+            if (closeReason.get() == null) {
                 RpcTransportListener currentListener = listener;
                 if (currentListener != null) {
                     currentListener.onError("RPC read failed: " + e.getMessage(), e);
                 }
             }
+        } catch (RuntimeException e) {
+            reason = "reader_error:" + e.getClass().getSimpleName();
+            throw e;
         } finally {
-            close();
+            readerPhase = "terminated";
+            close(reason);
         }
     }
 
