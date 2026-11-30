@@ -59,6 +59,28 @@ Zu Beginn prüfen Client und Server, ob beide denselben Zugangsschlüssel kennen
 
 Nach erfolgreicher Prüfung werden die RPC-Nachrichten verschlüsselt. Jede TCP-Zeile enthält dann einen Block der Form `enc1_<base64url>`. Das Präfix `enc1_` kennzeichnet verschlüsselte Daten; base64url stellt die Binärdaten als Text dar.
 
+#### Diagnose einer belegten Sitzung
+
+`Rejecting direct RPC client: active remote session already exists` bedeutet, dass der Server die vorherige direkte Verbindung weiterhin als offen betrachtet. Die neue Verbindung wird vor der Authentifizierung geschlossen. Ein Client kann dies als `TRANSPORT_CLOSED` anzeigen; dieser Code allein erklärt die Ursache nicht.
+
+Der direkte Transport hat keinen periodischen Heartbeat oder Inaktivitätstimeout und konfiguriert kein TCP-Keepalive. Die Sitzungsprüfung alle 250 ms beobachtet nur den lokalen Transportzustand. Ein Netzwerkausfall ohne beim Server eingehendes EOF oder Socket-Fehler kann den Platz daher belegt lassen. Auch ein verbundener, aber inaktiver Client sendet keine Anfragen.
+
+Protokolle für Verbindungen, Ablehnungen und Trennungen enthalten diese Diagnosefelder:
+
+| Feld | Bedeutung |
+|------|-----------|
+| `incomingConnectionId`, `incomingRemote` | Nummer des neuen Versuchs und Clientadresse mit Port. |
+| `active=[transport=direct-rpc-server-session-N, remote=..., local=...]` | Nummer und TCP-Endpunkte der Sitzung, die den Platz belegt. Die Nummerierung beginnt bei jedem Serverstart neu und umfasst abgelehnte Versuche. |
+| `openedAt`, `ageMs` | Erstellungszeit des authentifizierten Transports in UTC und Alter in Millisekunden. |
+| `receivedFrames`, `sentFrames` | Erfolgreich entschlüsselte eingehende und erfolgreich geschriebene ausgehende Frames nach der Authentifizierung. |
+| `lastReceiveAgoMs`, `lastSendAgoMs` | Millisekunden seit dem letzten erfolgreichen Lesen eines vollständigen Frames bzw. Schreiben; `-1` bedeutet, dass noch kein solcher Frame vorliegt. Erfolgreiches Schreiben bestätigt keinen Empfang beim Client. |
+| `readerPhase`, `readerState`, `writeInProgress` | Phase und Threadzustand des Lesers sowie eine laufende Schreiboperation. `reading` bedeutet normalerweise, dass auf einen weiteren Frame gewartet wird. |
+| `socketClosed`, `closeReason` | Lokaler Socketzustand und Schließgrund: `remote_eof`, `local_close`, `read_error:...`, `write_error:...` oder `reader_error:...`. `open` bedeutet, dass noch keine Schließung registriert wurde. |
+
+Sammeln Sie die Zeilen der ersten Verbindung, der Ablehnungen und einer eventuellen Trennung sowie die Clientprotokolle für denselben Zeitraum. Vergleichen Sie Sitzungsnummer, Endpunkt und Alter des letzten eingehenden Frames. Lange Funkstille ist ein Anlass, Geräteschlaf, Netzwerk-/VPN-Wechsel und weitere laufende Clients zu prüfen, beweist aber keine bestimmte Ursache. Bleibt `readerPhase=dispatching` oder `writeInProgress=true` ohne Fortschritt bestehen, erfassen Sie einen Thread-Dump des Servers. Die Momentaufnahmen sind Näherungen, da Lese- und Schreibvorgänge während der Erfassung weiterlaufen. Schlüssel, Nonces, Authentifizierungsnachweise und RPC-Inhalte werden in diesen Feldern nicht ausgegeben.
+
+Schließen Sie nach der Diagnose den bisherigen Client, um den Platz freizugeben. Erkennt der Server die Trennung nicht, stoppen und starten Sie den direkten RPC-Server. Dadurch wird die aktuelle direkte Sitzung beendet.
+
 <a id="external-rpc-router"></a>
 
 ### Verbindung über einen External RPC Router
