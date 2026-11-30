@@ -26,7 +26,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * Direct one-host/one-remote RPC server that does not require the external
  * router. It listens on a TCP port, authenticates a single remote peer with a
  * {@link RpcAccessKey}, derives an encrypted session, and then runs
- * {@link RpcServer} over that session.
+ * {@link RpcServer} over that session. A newly authenticated client replaces
+ * the previous direct session, including a socket whose peer disconnect has
+ * not yet been observed locally.
  *
  * @author Konstantin A. Smirnov (ks@privatepractice.app)
  */
@@ -35,6 +37,7 @@ public final class DirectRpcServer implements AutoCloseable {
     private static final Logger log = LoggerFactory.getLogger(DirectRpcServer.class);
     private static final Gson GSON = new Gson();
     private static final Duration SESSION_WATCH_INTERVAL = Duration.ofMillis(250);
+    private static final int HANDSHAKE_TIMEOUT_MS = 5_000;
 
     private final ServerSocket serverSocket;
     private final RpcMethodRegistry registry;
@@ -43,6 +46,8 @@ public final class DirectRpcServer implements AutoCloseable {
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final Object activeLock = new Object();
     private volatile ActiveSession activeSession;
+    // At most one handshake runs on the accept thread. Guarded by activeLock.
+    private Socket handshakingSocket;
     private volatile Thread acceptThread;
     private long connectionSequence;
 
@@ -136,9 +141,19 @@ public final class DirectRpcServer implements AutoCloseable {
         } catch (IOException e) {
             log.debug("Error closing direct RPC server socket", e);
         }
-        ActiveSession session = activeSession;
+        ActiveSession session;
+        Socket pending;
+        synchronized (activeLock) {
+            session = activeSession;
+            activeSession = null;
+            pending = handshakingSocket;
+            handshakingSocket = null;
+        }
         if (session != null) {
             session.close();
+        }
+        if (pending != null) {
+            closeQuietly(pending);
         }
         Thread thread = acceptThread;
         if (thread != null) {
@@ -170,23 +185,42 @@ public final class DirectRpcServer implements AutoCloseable {
         long connectionId = ++connectionSequence;
         long acceptedNanos = System.nanoTime();
         synchronized (activeLock) {
-            if (activeSession != null && activeSession.transport().isOpen()) {
-                log.info("Rejecting direct RPC client: active remote session already exists; "
-                                + "incomingConnectionId={}, incomingRemote={}, active=[{}]",
-                        connectionId, socket.getRemoteSocketAddress(), activeSession.transport().diagnosticSummary());
+            if (closed.get()) {
                 closeQuietly(socket);
                 return;
             }
-            activeSession = null;
+            handshakingSocket = socket;
         }
 
         try {
             log.debug("Direct RPC client authenticating: connectionId={}, remote={}, local={}",
                     connectionId, socket.getRemoteSocketAddress(), socket.getLocalSocketAddress());
             socket.setTcpNoDelay(true);
+            socket.setSoTimeout(HANDSHAKE_TIMEOUT_MS);
             BufferedReader reader = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
             BufferedWriter writer = new BufferedWriter(new OutputStreamWriter(socket.getOutputStream(), StandardCharsets.UTF_8));
             RpcSessionCipher sessionCipher = authenticateServerSide(reader, writer);
+            // Idle authenticated sessions are allowed; this timeout only bounds
+            // reads during authentication, not normal RPC traffic.
+            socket.setSoTimeout(0);
+
+            ActiveSession previous;
+            synchronized (activeLock) {
+                if (closed.get()) {
+                    closeQuietly(socket);
+                    return;
+                }
+                previous = activeSession;
+                activeSession = null;
+            }
+            if (previous != null) {
+                log.info("Replacing direct RPC client after successful authentication: "
+                                + "incomingConnectionId={}, incomingRemote={}, previous=[{}]",
+                        connectionId, socket.getRemoteSocketAddress(), previous.transport().diagnosticSummary());
+                // Never evict a session based on its IP address or idle time.
+                // Closing outside activeLock lets its watcher finish safely.
+                previous.close();
+            }
 
             LineRpcTransport transport = LineRpcTransport.fromAuthenticatedSocket(
                     socket,
@@ -196,17 +230,33 @@ public final class DirectRpcServer implements AutoCloseable {
                     sessionCipher);
             RpcServer rpcServer = new RpcServer(transport, registry, methodExecutor);
             ActiveSession session = new ActiveSession(transport, rpcServer);
+            boolean installed;
             synchronized (activeLock) {
-                activeSession = session;
+                installed = !closed.get();
+                if (installed) {
+                    activeSession = session;
+                }
+            }
+            if (!installed) {
+                session.close();
+                return;
             }
             log.info("Direct RPC client connected: {}", transport.diagnosticSummary());
             startSessionWatcher(session);
         } catch (Exception e) {
-            log.warn("Direct RPC client handshake failed: connectionId={}, remote={}, elapsedMs={}, error={}: {}",
-                    connectionId, socket.getRemoteSocketAddress(),
-                    Duration.ofNanos(System.nanoTime() - acceptedNanos).toMillis(),
-                    e.getClass().getSimpleName(), e.getMessage());
+            if (!closed.get()) {
+                log.warn("Direct RPC client handshake failed: connectionId={}, remote={}, elapsedMs={}, error={}: {}",
+                        connectionId, socket.getRemoteSocketAddress(),
+                        Duration.ofNanos(System.nanoTime() - acceptedNanos).toMillis(),
+                        e.getClass().getSimpleName(), e.getMessage());
+            }
             closeQuietly(socket);
+        } finally {
+            synchronized (activeLock) {
+                if (handshakingSocket == socket) {
+                    handshakingSocket = null;
+                }
+            }
         }
     }
 
@@ -246,7 +296,9 @@ public final class DirectRpcServer implements AutoCloseable {
 
     private void startSessionWatcher(ActiveSession session) {
         Thread watcher = new Thread(() -> {
-            while (!closed.get() && session.transport().isOpen()) {
+            // Shutdown closes the transport before the watcher releases its
+            // slot; checking closed here could hide it from close().
+            while (session.transport().isOpen()) {
                 if (session.transport().awaitClosed(SESSION_WATCH_INTERVAL)) {
                     break;
                 }
@@ -279,6 +331,7 @@ public final class DirectRpcServer implements AutoCloseable {
         @Override
         public void close() {
             server.close();
+            transport.close();
         }
     }
 }

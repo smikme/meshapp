@@ -51,33 +51,33 @@ Default parameters:
 | Port | `44030` |
 | Access key | A string starting with `mra1_...`. Generate it in settings, or let server mode generate one on startup if no key is set. |
 
-The direct server accepts one client that has passed key verification at a time. While that client is connected, new TCP connections are closed.
+The direct server serves one client at a time. Each incoming connection first verifies the access key. On success, the server closes the previous session and accepts the new one, even if the old socket's disconnect has not been detected. An invalid key or incomplete handshake does not interrupt the active session. Replacement is authorized by the key, not by matching IP addresses; the protocol has no separate device identity.
 
 First, client and server check that they know the same access key. This check is called authentication. During the check, they exchange unencrypted JSON messages, encoded in UTF-8, with one message per line.
 
 After the check succeeds, RPC messages are encrypted. Each TCP line then carries one encrypted frame in the form `enc1_<base64url>`. The `enc1_` prefix identifies encrypted data; base64url represents the binary data as text.
 
-#### Diagnosing an occupied session
+#### Reconnection and session diagnostics
 
-`Rejecting direct RPC client: active remote session already exists` means the server still considers the previous direct transport open. It closes the incoming connection before authentication. A client may report this as `TRANSPORT_CLOSED`; that code alone does not explain the disconnect.
+`Replacing direct RPC client after successful authentication` means the incoming client proved possession of the key and is replacing the previous session. Older versions logged `Rejecting direct RPC client: active remote session already exists` instead and closed the incoming connection before authentication. Clients could report that rejection as `TRANSPORT_CLOSED`; that code alone does not explain a disconnect.
 
-The direct transport has no periodic heartbeat or idle timeout and does not configure TCP keepalive. Its 250 ms session watcher only observes local transport state. A network loss without EOF or a socket error reaching the server can therefore leave the slot occupied. A connected client that is simply idle also produces no requests.
+The direct transport has no periodic heartbeat or authenticated-session idle timeout and does not configure TCP keepalive. Its 250 ms session watcher only observes local transport state. A network loss without EOF or a socket error can leave the old session open, but it no longer blocks a new connection with the correct key. During authentication, each socket read waits at most 5 seconds for data; the timeout is removed once authentication finishes.
 
-Connection, rejection and disconnection logs include these diagnostic fields:
+Connection, replacement and disconnection logs include these diagnostic fields:
 
 | Field | Meaning |
 |-------|---------|
 | `incomingConnectionId`, `incomingRemote` | Incoming attempt number and client address with port. |
-| `active=[transport=direct-rpc-server-session-N, remote=..., local=...]` | Number and TCP endpoints of the session occupying the slot. Numbering restarts with the server and includes rejected attempts. |
+| `previous=[transport=direct-rpc-server-session-N, remote=..., local=...]` | Number and TCP endpoints of the session being replaced. Numbering restarts with the server and includes failed attempts. Older logs called this field `active`. |
 | `openedAt`, `ageMs` | Authenticated transport creation time in UTC and age in milliseconds. |
 | `receivedFrames`, `sentFrames` | Successfully decrypted incoming frames and successfully written outgoing frames after authentication. |
 | `lastReceiveAgoMs`, `lastSendAgoMs` | Milliseconds since the last successful complete frame read or write; `-1` means no such frame yet. A successful write does not confirm client receipt. |
 | `readerPhase`, `readerState`, `writeInProgress` | Reader phase and thread state, and whether a write is in progress. `reading` usually means waiting for another frame. |
 | `socketClosed`, `closeReason` | Local socket state and closure reason: `remote_eof`, `local_close`, `read_error:...`, `write_error:...` or `reader_error:...`. `open` means no closure has been recorded. |
 
-Collect the initial connection, rejection and any disconnection lines, together with client logs for the same period. Compare the active session number, endpoint and last incoming frame age. A long silence is a reason to check device sleep, network/VPN changes and another running client, but does not prove any one cause. If `readerPhase=dispatching` or `writeInProgress=true` persists without progress, collect a server thread dump. Snapshots are approximate because reads and writes continue while they are collected. These fields exclude keys, nonces, authentication proofs and RPC contents.
+For recurring disconnects, collect connection, replacement, authentication failure and disconnection lines, together with client logs for the same period. Compare session numbers, endpoints and last incoming frame ages. A long silence is a reason to check device sleep, network/VPN changes and another running client, but does not prove any one cause. If `readerPhase=dispatching` or `writeInProgress=true` persists without progress, collect a server thread dump. Snapshots are approximate because reads and writes continue while they are collected. These fields exclude keys, nonces, authentication proofs and RPC contents.
 
-After collecting diagnostics, close the previous client to release the slot. If the server does not detect its disconnect, stop and restart the direct RPC server. This terminates the current direct session.
+Reconnect with the correct key to restore access; restarting the server to release the previous session is unnecessary. The latest successfully authenticated connection becomes active. Multiple clients automatically reconnecting with the same key can displace each other, so keep only one client instance connected directly.
 
 ### External RPC Router
 
@@ -397,6 +397,7 @@ The server sends events on its own initiative, for example when a chat message a
 | `system.ping` during connection setup | 5 seconds |
 | RPC calls from application forms | Usually 15 seconds |
 | Opening a direct TCP connection | 5 seconds |
+| Server waiting for direct-client authentication data, per socket read | 5 seconds |
 | Connecting and authenticating through a router | 8 seconds |
 | Interval between router connection checks | 15 seconds |
 | Allowed time without router messages | 45 seconds |
